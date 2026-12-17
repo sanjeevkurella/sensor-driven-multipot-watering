@@ -1,0 +1,458 @@
+// ============================================================================
+//  4-Plant FreeRTOS Irrigation Controller (ESP32) -- logging + Wi-Fi dashboard + on-device ML advice
+//  Keep health_model.h and watering_model.h in the same folder as this .ino.
+//  Tools -> Partition Scheme -> Huge APP (3MB No OTA) is required.
+//  Open the IP address printed in the log (LOG,...,WIFI,...) in a browser on the same Wi-Fi.
+//
+//  TEST_MODE 1 : pumps never auto-run. Prints raw ADC of all 4 sensors every 1 s.
+//                Type 1, 2, 3 or 4 in Serial Monitor (115200) to run that pump
+//                for PUMP_ON_MS -> use for sensor calibration and pump flow (mL).
+//  TEST_MODE 0 : normal automatic irrigation for 8 h, then all pumps stop (END line). Every line starting with "LOG,"
+//                is captured by plant_logger.py for the paper's results.
+//
+//  Log format:  LOG,<ms>,<event>,<plant>,<value>,<extra>
+//    SOIL     plant, adc, DRY/WET          (every scan, every 500 ms)
+//    QUEUED   plant, adc
+//    SKIP     plant, adc                   (re-check found it wet)
+//    PUMP_ON  plant, adc, queue_wait_ms
+//    PUMP_OFF plant, adc_after, pump_ms
+//    STATS    0, scan_period_max_ms, "free_heap;sensor_stack;water_stack;web_stack"  (every 60 s)
+//    WIFI     0, connect_time_ms, IP address of the dashboard
+//    ML       plant, health(1-5), "water_ml;soil_pct;type;temp;hum;inference_us;reason"
+// ============================================================================
+#include <Arduino.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include <WiFi.h>
+#include <WebServer.h>
+#include "health_model.h"     // compact Random Forest: health score 1-5
+#include "watering_model.h"   // compact Random Forest: watering volume (mL)
+
+#define TEST_MODE 0          // <<< 1 = calibration / pump-flow test, 0 = experiment
+
+// ---------- Configuration ----------
+#define NUM_PLANTS 4
+const int relayPins[NUM_PLANTS] = {25, 26, 27, 14};
+const int soilPins[NUM_PLANTS]  = {32, 33, 34, 35};
+// Measured in pots: wet soil ~1100-1270, dry soil ~3180-3310. HIGHER = DRIER.
+// Plant is DRY when value > threshold. 2000 sits well between the two.
+const int threshold[NUM_PLANTS] = {2000, 2000, 2000, 2000};
+
+const unsigned long PUMP_ON_MS         = 3000;   // ~27 mL per service (measured flow 250 mL / 28 s)
+const unsigned long COOLDOWN_MS        = 60000;  // 60 s for water to soak in before re-check
+const unsigned long EXPERIMENT_MS      = 8UL * 60UL * 60UL * 1000UL;  // auto-stop after 8 h (overnight)
+const int           MAX_DOSES          = 12;     // safety cap per plant (~320 mL) for unattended run
+const unsigned long SENSOR_INTERVAL_MS = 500;    // scan period
+const int           ADC_SAMPLES        = 8;      // averaged per reading
+const unsigned long STATS_INTERVAL_MS  = 60000;
+
+// ---------- Wi-Fi (web dashboard) ----------
+#define WEB_ENABLED 1                       // 0 = run without Wi-Fi
+const char *WIFI_SSID = "YOUR_WIFI_SSID";          // your network name
+const char *WIFI_PASS = "YOUR_WIFI_PASSWORD";       // your network password
+const unsigned long WIFI_TIMEOUT_MS = 20000; // irrigation never waits for Wi-Fi
+
+#define RELAY_ON  LOW   // active-LOW relay module
+#define RELAY_OFF HIGH
+
+// ---------- RTOS objects and shared state ----------
+QueueHandle_t     plantQueue;
+SemaphoreHandle_t serialMutex;      // stops the two tasks garbling Serial output
+SemaphoreHandle_t adcMutex;         // FIX: ADC is shared by both tasks; reads must not overlap
+portMUX_TYPE      stateMux = portMUX_INITIALIZER_UNLOCKED;
+TaskHandle_t      sensorHandle = NULL, wateringHandle = NULL, webHandle = NULL;
+WebServer         server(80);
+
+bool          plantQueued[NUM_PLANTS]     = {false};
+bool          hasBeenServiced[NUM_PLANTS] = {false};
+unsigned long lastServiceTime[NUM_PLANTS] = {0};
+unsigned long queuedAt[NUM_PLANTS]        = {0};
+int           doseCount[NUM_PLANTS]       = {0};
+volatile unsigned long maxScanPeriod      = 0;
+volatile bool experimentOver              = false;
+int           lastSoil[NUM_PLANTS]        = {0};      // latest reading, for the dashboard
+bool          pumpOn[NUM_PLANTS]          = {false};  // pump state, for the dashboard
+
+// ---------- ML advice settings (entered by the user on the /settings page) ----------
+// Model inputs: plant type (0 Aloe Vera, 1 Money Plant, 2 Snake Plant, 3 Spider Plant),
+// room temperature (C), relative humidity (%), soil moisture (%).
+const char *PLANT_NAMES[4] = {"Aloe Vera", "Money Plant", "Snake Plant", "Spider Plant"};
+const char *HEALTH_NAMES[6] = {"-", "Critical", "Poor", "Fair", "Good", "Excellent"};
+const int   ADC_WET = 1100, ADC_DRY = 3300;          // in-pot calibration (higher = drier)
+const float SM_MIN = 3.0f, SM_MAX = 70.0f;           // soil-moisture range of the training data
+const float PUMP_ML_PER_S = 8.93f;                   // measured: 250 mL in 28 s
+float roomTempC = 28.0f, roomHumPct = 60.0f;
+int   plantType[NUM_PLANTS] = {1, 1, 1, 1};          // all Money Plant by default
+bool  envSet = false;                                // true once the user has saved room conditions
+struct MlResult { uint8_t health; float waterMl; float soilPct; unsigned long us; };  // defined before any function (Arduino IDE)
+
+// Dashboard snapshot type (defined here, before any function, for the Arduino IDE)
+struct Snapshot { int soil[NUM_PLANTS]; bool pump[NUM_PLANTS]; bool queued[NUM_PLANTS]; int doses[NUM_PLANTS]; unsigned long coolLeft[NUM_PLANTS]; };
+
+// ---------- Helpers ----------
+int readSoil(int plant) {
+  long sum = 0;
+  bool locked = adcMutex && xSemaphoreTake(adcMutex, portMAX_DELAY) == pdTRUE;
+  for (int k = 0; k < ADC_SAMPLES; k++) {
+    sum += analogRead(soilPins[plant]);
+    delayMicroseconds(200);
+  }
+  if (locked) xSemaphoreGive(adcMutex);
+  return sum / ADC_SAMPLES;
+}
+
+void logLine(const char *event, int plant, long value, const char *extra) {
+  if (xSemaphoreTake(serialMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    Serial.printf("LOG,%lu,%s,%d,%ld,%s\n", millis(), event, plant, value, extra);
+    xSemaphoreGive(serialMutex);
+  }
+}
+
+// ---------- Sensor monitoring task ----------
+void sensorTask(void *parameter) {
+  unsigned long lastScan = 0, lastStats = 0;
+  while (true) {
+    if (!experimentOver && millis() >= EXPERIMENT_MS) {
+      experimentOver = true;
+      for (int i = 0; i < NUM_PLANTS; i++) digitalWrite(relayPins[i], RELAY_OFF);
+      logLine("END", 0, millis(), "8h complete - press Ctrl+C on PC");
+    }
+    if (experimentOver) { vTaskDelay(pdMS_TO_TICKS(5000)); continue; }
+
+    unsigned long start = millis();
+    if (lastScan) {
+      unsigned long period = start - lastScan;
+      if (period > maxScanPeriod) maxScanPeriod = period;
+    }
+    lastScan = start;
+
+    for (int i = 0; i < NUM_PLANTS; i++) {
+      int value = readSoil(i);
+      bool isDry = value > threshold[i];
+      portENTER_CRITICAL(&stateMux); lastSoil[i] = value; portEXIT_CRITICAL(&stateMux);
+      logLine("SOIL", i + 1, value, isDry ? "DRY" : "WET");
+      if (!isDry) continue;
+
+      bool eligible = false;
+      unsigned long now = millis();
+      portENTER_CRITICAL(&stateMux);
+      bool cooldownComplete = !hasBeenServiced[i] ||
+                              (unsigned long)(now - lastServiceTime[i]) >= COOLDOWN_MS;
+      if (!plantQueued[i] && cooldownComplete) {
+        plantQueued[i] = true;
+        queuedAt[i] = now;
+        eligible = true;
+      }
+      portEXIT_CRITICAL(&stateMux);
+
+      if (eligible) {
+        int idx = i;
+        if (xQueueSend(plantQueue, &idx, 0) == pdPASS) {
+          logLine("QUEUED", i + 1, value, "");
+        } else {
+          portENTER_CRITICAL(&stateMux);
+          plantQueued[i] = false;
+          portEXIT_CRITICAL(&stateMux);
+        }
+      }
+    }
+
+    if (millis() - lastStats >= STATS_INTERVAL_MS) {
+      lastStats = millis();
+      char extra[64];
+      snprintf(extra, sizeof(extra), "%u;%u;%u;%u",
+               (unsigned)ESP.getFreeHeap(),
+               (unsigned)uxTaskGetStackHighWaterMark(sensorHandle),
+               (unsigned)uxTaskGetStackHighWaterMark(wateringHandle),
+               webHandle ? (unsigned)uxTaskGetStackHighWaterMark(webHandle) : 0u);
+      logLine("STATS", 0, maxScanPeriod, extra);
+      maxScanPeriod = 0;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(SENSOR_INTERVAL_MS));
+  }
+}
+
+// ---------- Watering service task ----------
+void wateringTask(void *parameter) {
+  int p;
+  char extra[24];
+  while (true) {
+    if (xQueueReceive(plantQueue, &p, portMAX_DELAY) != pdPASS) continue;
+
+    if (experimentOver) continue;
+    int value = readSoil(p);
+    if (value <= threshold[p]) {                 // re-check before watering
+      logLine("SKIP", p + 1, value, "");
+      portENTER_CRITICAL(&stateMux);
+      plantQueued[p] = false;
+      portEXIT_CRITICAL(&stateMux);
+      continue;
+    }
+
+    if (doseCount[p] >= MAX_DOSES) {             // safety cap reached
+      logLine("LIMIT", p + 1, value, "max doses reached - pump locked");
+      portENTER_CRITICAL(&stateMux);
+      lastServiceTime[p] = millis();            // re-check only after cooldown
+      hasBeenServiced[p] = true;
+      plantQueued[p] = false;
+      portEXIT_CRITICAL(&stateMux);
+      continue;
+    }
+    doseCount[p]++;
+
+    unsigned long waitMs = millis() - queuedAt[p];
+    snprintf(extra, sizeof(extra), "%lu", waitMs);
+    logLine("PUMP_ON", p + 1, value, extra);
+
+    unsigned long t0 = millis();
+    digitalWrite(relayPins[p], RELAY_ON);
+    portENTER_CRITICAL(&stateMux); pumpOn[p] = true; portEXIT_CRITICAL(&stateMux);
+    vTaskDelay(pdMS_TO_TICKS(PUMP_ON_MS));
+    digitalWrite(relayPins[p], RELAY_OFF);
+    portENTER_CRITICAL(&stateMux); pumpOn[p] = false; portEXIT_CRITICAL(&stateMux);
+    unsigned long pumpMs = millis() - t0;
+
+    portENTER_CRITICAL(&stateMux);
+    lastServiceTime[p] = millis();
+    hasBeenServiced[p] = true;
+    plantQueued[p] = false;
+    portEXIT_CRITICAL(&stateMux);
+
+    snprintf(extra, sizeof(extra), "%lu", pumpMs);
+    logLine("PUMP_OFF", p + 1, readSoil(p), extra);
+  }
+}
+
+// ---------- Web dashboard ----------
+
+Snapshot takeSnapshot() {                       // copy shared state quickly, build HTML outside the lock
+  Snapshot s; unsigned long now = millis();
+  portENTER_CRITICAL(&stateMux);
+  for (int i = 0; i < NUM_PLANTS; i++) {
+    s.soil[i] = lastSoil[i]; s.pump[i] = pumpOn[i]; s.queued[i] = plantQueued[i]; s.doses[i] = doseCount[i];
+    unsigned long el = now - lastServiceTime[i];
+    s.coolLeft[i] = (hasBeenServiced[i] && el < COOLDOWN_MS) ? (COOLDOWN_MS - el) / 1000 : 0;
+  }
+  portEXIT_CRITICAL(&stateMux);
+  return s;
+}
+
+// Raw ADC -> soil moisture %, mapped linearly onto the training range (wet -> 70 %, dry -> 3 %).
+float soilPercent(int adc) {
+  float f = (float)(ADC_DRY - adc) / (float)(ADC_DRY - ADC_WET);
+  if (f < 0) f = 0; if (f > 1) f = 1;
+  return SM_MIN + f * (SM_MAX - SM_MIN);
+}
+
+MlResult runModels(int plant, int adc) {        // runs both compact models on the ESP32
+  float t, h; int type;
+  portENTER_CRITICAL(&stateMux); t = roomTempC; h = roomHumPct; type = plantType[plant]; portEXIT_CRITICAL(&stateMux);
+  MlResult r; r.soilPct = soilPercent(adc);
+  float x[4] = {(float)type, t, h, r.soilPct};
+  unsigned long t0 = micros();
+  r.health = health_model_predict(x);
+  r.waterMl = watering_model_predict(x);
+  r.us = micros() - t0;
+  return r;
+}
+
+void logMl(const char *why) {                    // record the advice in the serial log
+  Snapshot s = takeSnapshot();
+  for (int i = 0; i < NUM_PLANTS; i++) {
+    MlResult r = runModels(i, s.soil[i]);
+    char extra[96];
+    snprintf(extra, sizeof(extra), "%.0f;%.1f;%d;%.1f;%.1f;%lu;%s", r.waterMl, r.soilPct, plantType[i], roomTempC, roomHumPct, r.us, why);
+    logLine("ML", i + 1, r.health, extra);
+  }
+}
+
+String pageHead(const char *title, bool refresh) {
+  String p = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>";
+  if (refresh) p += "<meta http-equiv='refresh' content='2'>";
+  p += "<title>" + String(title) + "</title><style>";
+  p += "body{font-family:Arial;background:#111;color:#fff;text-align:center;margin:0;padding:12px}";
+  p += ".card{display:inline-block;background:#222;margin:8px;padding:14px;border-radius:14px;width:200px;vertical-align:top}";
+  p += ".on{color:lime;font-weight:bold}.off{color:#f55;font-weight:bold}.dry{color:orange;font-weight:bold}.wet{color:cyan;font-weight:bold}";
+  p += ".ml{background:#1b2a3a;border-radius:10px;padding:6px;margin-top:8px}.h1{color:#f44}.h2{color:orange}.h3{color:#ff0}.h4{color:#9f9}.h5{color:lime}";
+  p += "a{color:#8cf}small{color:#aaa}input,select{font-size:16px;margin:4px;padding:4px;width:150px}";
+  p += "button{font-size:16px;padding:8px 20px;margin-top:10px}</style></head><body>";
+  return p;
+}
+
+void handleRoot() {
+  Snapshot s = takeSnapshot();
+  String page = pageHead("Smart Irrigation", true);
+  page.reserve(6000);
+  page += "<h1>Smart Irrigation System</h1>";
+  page += "<small>Uptime " + String(millis() / 1000) + " s &middot; dry threshold " + String(threshold[0]) + " (higher = drier) &middot; refresh 2 s</small><br>";
+  if (envSet) page += "<p><small>Room: " + String(roomTempC, 1) + " &deg;C, " + String(roomHumPct, 0) + " % RH &middot; <a href='/settings'>change</a></small></p>";
+  else page += "<p><a href='/settings'>Enter room temperature, humidity and plant types for ML advice</a></p>";
+  for (int i = 0; i < NUM_PLANTS; i++) {
+    bool dry = s.soil[i] > threshold[i];
+    page += "<div class='card'><h2>Plant " + String(i + 1) + "</h2><small>" + String(PLANT_NAMES[plantType[i]]) + "</small>";
+    page += "<p>Soil value: " + String(s.soil[i]) + "</p>";
+    page += dry ? "<p class='dry'>Soil: DRY</p>" : "<p class='wet'>Soil: WET</p>";
+    page += s.pump[i] ? "<p class='on'>Pump ON</p>" : "<p class='off'>Pump OFF</p>";
+    if (s.queued[i]) page += "<p>Waiting in queue</p>";
+    if (s.coolLeft[i] > 0) page += "<p>Cooldown: " + String(s.coolLeft[i]) + " s</p>";
+    page += "<small>Doses used: " + String(s.doses[i]) + " / " + String(MAX_DOSES) + "</small>";
+    if (envSet) {
+      MlResult r = runModels(i, s.soil[i]);
+      page += "<div class='ml'><small>ML advice (on-device)</small>";
+      page += "<p class='h" + String(r.health) + "'>Health: " + String(r.health) + " - " + String(HEALTH_NAMES[r.health]) + "</p>";
+      page += "<p>Water: " + String(r.waterMl, 0) + " mL<br><small>(about " + String(r.waterMl / PUMP_ML_PER_S, 1) + " s of pumping)</small></p>";
+      page += "<small>est. soil moisture " + String(r.soilPct, 0) + " % &middot; " + String(r.us) + " &micro;s</small></div>";
+    }
+    page += "</div>";
+  }
+  page += "<p><small>ML advice is indicative; watering is controlled by the threshold logic.</small></p></body></html>";
+  server.send(200, "text/html", page);
+}
+
+void handleSettings() {
+  if (server.hasArg("t") && server.hasArg("h")) {          // form submitted
+    float t = server.arg("t").toFloat(), h = server.arg("h").toFloat();
+    if (t < 0 || t > 50 || h < 0 || h > 100) { server.send(400, "text/plain", "Temperature must be 0-50 C and humidity 0-100 %"); return; }
+    int types[NUM_PLANTS];
+    for (int i = 0; i < NUM_PLANTS; i++) {
+      String k = "p" + String(i + 1);
+      int v = server.hasArg(k) ? server.arg(k).toInt() : plantType[i];
+      types[i] = (v >= 0 && v <= 3) ? v : plantType[i];
+    }
+    portENTER_CRITICAL(&stateMux);
+    roomTempC = t; roomHumPct = h; envSet = true;
+    for (int i = 0; i < NUM_PLANTS; i++) plantType[i] = types[i];
+    portEXIT_CRITICAL(&stateMux);
+    logMl("user");
+    server.sendHeader("Location", "/"); server.send(303, "text/plain", "");
+    return;
+  }
+  String page = pageHead("Room settings", false);
+  page += "<h1>Room conditions for ML advice</h1><form action='/settings' method='get'>";
+  page += "<p>Room temperature (&deg;C)<br><input name='t' type='number' step='0.1' value='" + String(roomTempC, 1) + "'></p>";
+  page += "<p>Relative humidity (%)<br><input name='h' type='number' step='1' value='" + String(roomHumPct, 0) + "'></p>";
+  for (int i = 0; i < NUM_PLANTS; i++) {
+    page += "<p>Plant " + String(i + 1) + "<br><select name='p" + String(i + 1) + "'>";
+    for (int k = 0; k < 4; k++) page += "<option value='" + String(k) + "'" + (plantType[i] == k ? " selected" : "") + ">" + String(PLANT_NAMES[k]) + "</option>";
+    page += "</select></p>";
+  }
+  page += "<button type='submit'>Save</button></form>";
+  page += "<p><small>The models were trained for 18-40 &deg;C and 24-84 % RH.</small></p><p><a href='/'>Back to dashboard</a></p></body></html>";
+  server.send(200, "text/html", page);
+}
+
+void handleData() {                              // machine-readable status
+  Snapshot s = takeSnapshot();
+  String j = "{\"uptime_s\":" + String(millis() / 1000) + ",\"room_c\":" + String(roomTempC, 1) + ",\"room_rh\":" + String(roomHumPct, 0) + ",\"plants\":[";
+  for (int i = 0; i < NUM_PLANTS; i++) {
+    if (i) j += ",";
+    j += "{\"id\":" + String(i + 1) + ",\"type\":" + String(plantType[i]) + ",\"adc\":" + String(s.soil[i]) + ",\"dry\":" + String(s.soil[i] > threshold[i] ? "true" : "false")
+       + ",\"pump\":" + String(s.pump[i] ? "true" : "false") + ",\"doses\":" + String(s.doses[i]) + ",\"cooldown_s\":" + String(s.coolLeft[i]);
+    if (envSet) {
+      MlResult r = runModels(i, s.soil[i]);
+      j += ",\"health\":" + String(r.health) + ",\"water_ml\":" + String(r.waterMl, 1) + ",\"soil_pct\":" + String(r.soilPct, 1) + ",\"ml_us\":" + String(r.us);
+    }
+    j += "}";
+  }
+  j += "]}";
+  server.send(200, "application/json", j);
+}
+
+void webTask(void *parameter) {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_TIMEOUT_MS) vTaskDelay(pdMS_TO_TICKS(250));
+  bool started = false;
+  unsigned long lastTry = millis(), lastMl = millis();
+  while (true) {
+    if (envSet && millis() - lastMl >= 60000) { lastMl = millis(); logMl("periodic"); }   // ML advice logged every minute
+    if (WiFi.status() == WL_CONNECTED) {
+      if (!started) {
+        server.on("/", handleRoot);
+        server.on("/settings", handleSettings);
+        server.on("/data", handleData);
+        server.begin();
+        started = true;
+        logLine("WIFI", 0, millis() - t0, WiFi.localIP().toString().c_str());
+      }
+      server.handleClient();
+      vTaskDelay(pdMS_TO_TICKS(10));
+    } else {
+      if (millis() - lastTry > 30000) {           // retry quietly; irrigation keeps running
+        lastTry = millis();
+        logLine("WIFI_RETRY", 0, 0, "");
+        WiFi.disconnect(); WiFi.begin(WIFI_SSID, WIFI_PASS);
+      }
+      vTaskDelay(pdMS_TO_TICKS(500));
+    }
+  }
+}
+
+// ---------- Test mode (calibration + pump flow) ----------
+void runTestMode() {
+  Serial.println("TEST MODE: raw ADC every 1 s. Type 1-4 to run that pump.");
+  Serial.println("Calibration: note each sensor in DRY AIR, then in a glass of WATER.");
+  unsigned long last = 0;
+  while (true) {
+    if (Serial.available()) {
+      char c = Serial.read();
+      if (c >= '1' && c <= '0' + NUM_PLANTS) {
+        int p = c - '1';
+        Serial.printf(">> Pump %d ON for %lu ms\n", p + 1, PUMP_ON_MS);
+        digitalWrite(relayPins[p], RELAY_ON);
+        delay(PUMP_ON_MS);
+        digitalWrite(relayPins[p], RELAY_OFF);
+        Serial.printf(">> Pump %d OFF\n", p + 1);
+      }
+    }
+    if (millis() - last >= 1000) {
+      last = millis();
+      Serial.printf("S1=%4d  S2=%4d  S3=%4d  S4=%4d\n",
+                    readSoil(0), readSoil(1), readSoil(2), readSoil(3));
+    }
+  }
+}
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(115200);
+  analogReadResolution(12);                       // 0-4095
+  analogSetAttenuation(ADC_11db);                 // full 0-3.3 V range
+  for (int i = 0; i < NUM_PLANTS; i++) {
+    pinMode(relayPins[i], OUTPUT);
+    digitalWrite(relayPins[i], RELAY_OFF);
+  }
+  delay(500);
+
+#if TEST_MODE
+  runTestMode();
+#endif
+
+  plantQueue  = xQueueCreate(NUM_PLANTS, sizeof(int));
+  serialMutex = xSemaphoreCreateMutex();
+  adcMutex    = xSemaphoreCreateMutex();
+  if (!plantQueue || !serialMutex || !adcMutex) {
+    Serial.println("ERROR: RTOS object creation failed");
+    while (true) delay(1000);
+  }
+
+  BaseType_t ok1 = xTaskCreate(sensorTask,   "SensorTask",   4096, NULL, 1, &sensorHandle);
+  BaseType_t ok2 = xTaskCreate(wateringTask, "WateringTask", 4096, NULL, 2, &wateringHandle);
+  if (ok1 != pdPASS || ok2 != pdPASS) {
+    Serial.println("ERROR: task creation failed");
+    for (int i = 0; i < NUM_PLANTS; i++) digitalWrite(relayPins[i], RELAY_OFF);
+    while (true) delay(1000);
+  }
+#if WEB_ENABLED
+  // Web dashboard on core 0 with the Wi-Fi stack; lowest priority so it never delays irrigation.
+  if (xTaskCreatePinnedToCore(webTask, "WebTask", 8192, NULL, 1, &webHandle, 0) != pdPASS)
+    Serial.println("WARNING: web task not started (irrigation continues)");
+#endif
+  Serial.println("4-Plant RTOS Irrigation Started");
+}
+
+void loop() { vTaskDelay(pdMS_TO_TICKS(1000)); }
