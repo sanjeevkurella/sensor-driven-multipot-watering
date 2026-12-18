@@ -78,7 +78,7 @@ Every line: `pc_time,esp_ms,event,plant,value,extra` (plant 1–4, 0 = system).
   for the 500 mL pots of the prototype.
 
 ## Citation
-If you use this material, please cite the paper (citation to be added on publication).
+If you use this material, please cite the dataset/software record (DOI: `10.5281/zenodo.25368390`; see [CITATION.cff](CITATION.cff)) and the accompanying paper (citation to be added on publication).
 
 ## Licence
 Dual-licensed (see [LICENSE](LICENSE)):

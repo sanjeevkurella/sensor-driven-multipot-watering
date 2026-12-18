@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this dataset, code, firmware, or experimental logs, please cite it using the metadata below."
+title: "Sensor-Driven Multi-Pot Smart Irrigation Dataset, Edge TinyML Models, Firmware, and Experimental Logs"
+version: "v1.0.0"
+doi: 10.5281/zenodo.25368390
+date-released: "2026-12-18"
+license: MIT
+repository-code: "https://github.com/sanjeevkurella/sensor-driven-multipot-watering"
+authors:
+  - family-names: "Sona"
+    given-names: "Deepika Rani"
+    affiliation: "VIT Vellore"
+  - family-names: "Chandra"
+    given-names: "Surabhi Sarath"
+    affiliation: "VIT Vellore"
+  - family-names: "Kurella"
+    given-names: "Sanjeev"
+    affiliation: "VIT Vellore"
+keywords:
+  - "smart irrigation"
+  - "TinyML"
+  - "ESP32"
+  - "FreeRTOS"
+  - "random forest"
+  - "plant monitoring"
+  - "synthetic dataset"
